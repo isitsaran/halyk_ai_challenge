@@ -1,0 +1,1 @@
+# halyk_ai_challenge
