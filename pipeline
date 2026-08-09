@@ -1,0 +1,218 @@
+"""
+Оркестратор: собирает все шаги в единый процесс от сырых файлов до заполненного
+submission.json.
+
+=== ИЗМЕНЕНИЯ (миграция Gemini -> Groq, см. более раннюю секцию истории) ===
+1. Смарт-сжатие контекста леджера — _compact_transactions_csv().
+2. Пейсинг агента / троттлинг — GROQ_DELAY_SECONDS.
+(без изменений в этой версии, см. комментарии внутри функций)
+
+=== ИЗМЕНЕНИЯ (повышение точности под 8B-модель, см. отчёт валидации в чате) ===
+
+3. ПОСТ-ПРОЦЕССИНГ ЧЕРЕЗ postprocess.sanitize_llm_result() (п.1, п.2, п.4 задачи)
+   Сырой ответ call_llm() больше не кладётся в submission напрямую. Для каждой
+   ячейки строится:
+     - txn_lookup  = {txn_id -> amount_usd} ПО ВСЕМ транзакциям ЭТОГО счёта
+       (не по 55-59 в CSV-контексте модели, а по полному DataFrame после
+       convert_ledger_to_usd) — нужен и для гибридного пересчёта суммы, и
+       для проверки, что evidence_txn_id физически существует.
+     - valid_txn_ids = set(txn_lookup.keys()) — для guard_evidence_hallucination.
+   sanitize_llm_result() прогоняет ответ через все три защиты (типы, галлюцинации,
+   гибридная математика) и возвращает уже безопасную для validate.py ячейку плюс
+   флаг needs_review — такие ячейки не отбрасываются и не блокируют сохранение,
+   но собираются в отдельный список и печатаются в конце прогона, чтобы команда
+   проверила их руками перед сдачей (особенно те, где status форсирован в BREACH
+   или где гибридный пересчёт не сработал из-за computation_type != "sum").
+
+4. _compact_transactions_csv() разделена на подготовку DataFrame
+   (_prepare_account_transactions, вызывает convert_ledger_to_usd ОДИН раз на
+   счёт) и собственно сборку CSV-строки для промпта — так DataFrame с
+   amount_usd переиспользуется и для txn_lookup, без повторных FX-запросов.
+"""
+import os
+import json
+import logging
+import time
+
+from ingest import load_ledger, process_documents
+from doc_index import index_documents, select_current_agreement
+from mapping import build_mapping
+from covenant_extract import extract_covenants
+from llm_client import call_llm
+from validate import validate_and_save
+from fx_convert import convert_ledger_to_usd
+from postprocess import sanitize_llm_result
+
+logger = logging.getLogger(__name__)
+
+COVENANT_POINTS = ["6.1", "6.2", "6.3"]
+
+# Колонки, реально нужные модели для поиска улик. currency/amount/fx_rate/fx_source
+# остаются в DataFrame для аудита и для txn_lookup, но не отправляются в промпт.
+LLM_CONTEXT_COLUMNS = ["txn_id", "date", "amount_usd", "counterparty", "description"]
+
+GROQ_DELAY_SECONDS = float(os.environ.get("GROQ_DELAY_SECONDS", "33"))
+# ПОЧЕМУ 35 (для llama-3.3-70b-versatile — GROQ_DEFAULT_MODEL по умолчанию):
+# у versatile TPM = 12 000/60с (вдвое выше, чем 6 000 у fallback-модели
+# llama-3.1-8b-instant). Реальный худший случай по датасету (счёт P6): входные
+# токены (транзакции + все 3 текста ковенантов) ~2100 + max_tokens 3500 = 5600
+# резервируется на 1 вызов. 12000/5600 ≈ 2.14 вызова/60с -> нужно ~28с между
+# вызовами, 35с — с запасом. Весь прогон (12 вызовов) на versatile укладывается
+# и в TPD (100 000): 12 * 5600 = 67 200, с запасом 32 800 токенов.
+# ВАЖНО: если переключаешься на fallback-модель llama-3.1-8b-instant (TPM=6000,
+# TPD=500000) вручную через LLM_MODEL — верни паузу к 65с, иначе снова 413/429.
+
+
+def _prepare_account_transactions(acc_txns):
+    """
+    Конвертирует валюты ОДИН раз на счёт (см. fx_convert.py) и возвращает полный
+    DataFrame с колонкой amount_usd. Используется и для CSV-контекста модели
+    (_compact_transactions_csv), и для txn_lookup/valid_txn_ids в постпроцессинге —
+    так повторного обращения к FX-кэшу/API на один и тот же счёт не происходит.
+    """
+    df = convert_ledger_to_usd(acc_txns)
+    non_usd = df["currency"].str.upper() != "USD"
+    if non_usd.any():
+        fallback_used = (df.loc[non_usd, "fx_source"] == "fallback").sum()
+        logger.info(
+            f"Счёт содержит {non_usd.sum()} транзакций не в USD "
+            f"(валюты: {sorted(df.loc[non_usd, 'currency'].unique())}); "
+            f"уже сконвертированы в колонку amount_usd "
+            f"({'из них по fallback-курсу: ' + str(fallback_used) if fallback_used else 'все по живому курсу'})."
+        )
+    return df
+
+
+def _compact_transactions_csv(df) -> str:
+    """
+    Готовит компактный CSV транзакций для контекста LLM из уже сконвертированного
+    DataFrame (df — результат _prepare_account_transactions). Pipe-delimited,
+    т.к. в description встречаются запятые внутри текста.
+
+    ОБРЕЗКА description (см. отчёт по 413 на llama-3.1-8b-instant, счёт ACC-7810/P10,
+    59 транзакций — самый длинный счёт в датасете): TPM-лимит был превышен всего на
+    49 токенов из 6000, то есть проблема не в "модель не тянет объём", а в том, что
+    именно САМЫЙ длинный счёт впритык не помещается. description обрезается до
+    MAX_DESCRIPTION_CHARS символов — этого достаточно, чтобы модель поняла суть
+    операции (обычно "Interest recovery on overpayment — Pavlodar block..." и т.п.),
+    но экономит заметную часть токенов на каждой строке, особенно на счетах с
+    59-транзакциями. Полное описание всё равно остаётся в леджере и в fx-кэше для
+    аудита — обрезается только то, что уходит в промпт.
+    """
+    MAX_DESCRIPTION_CHARS = 40
+    compact = df[LLM_CONTEXT_COLUMNS].copy()
+    compact["description"] = compact["description"].astype(str).str.slice(0, MAX_DESCRIPTION_CHARS)
+    return compact.to_csv(sep="|", index=False)
+
+
+def run_pipeline(data_dir: str, output_path: str = "submission.json") -> dict:
+    ledger_path = os.path.join(data_dir, "master_ledger_2025.csv")
+    docs_dir = os.path.join(data_dir, "documents")
+    template_path = os.path.join(data_dir, "submission_template.json")
+
+    # Шаг 1: загрузка сырых данных
+    ledger_df = load_ledger(ledger_path)
+    docs_text = process_documents(docs_dir)
+
+    # Шаг 2: индексация документов, шаг 3: маппинг сценариев
+    doc_idx = index_documents(docs_text)
+    scenario_mapping = build_mapping(ledger_df)
+
+    with open(template_path, "r", encoding="utf-8") as f:
+        submission = json.load(f)
+
+    manual_review = []       # сценарии без действующего договора — как раньше
+    needs_review_cells = []  # НОВОЕ: ячейки, которые постпроцессинг был вынужден
+                              # подправить (форс-статус, нераспарсенный actual,
+                              # выброшенная галлюцинация, неудавшийся пересчёт) —
+                              # структурно валидны, но точность не гарантирована
+    is_first_call = True
+
+    # Прогресс-счётчик на INFO-уровне (без --debug логи иначе не показывают вообще
+    # никакого признака того, что процесс движется, а не завис — 36 вызовов с
+    # паузами и возможными ретраями легко растягиваются на 15-40+ минут).
+    total_cells = sum(len(covs) for scenario_id, covs in submission["answers"].items()
+                       if scenario_id in scenario_mapping)
+    cell_counter = 0
+    run_started = time.time()
+
+    for scenario_id, account_id in sorted(scenario_mapping.items()):
+        if scenario_id not in submission["answers"]:
+            continue
+
+        acc_txns = ledger_df[ledger_df["account_id"] == account_id]
+
+        agreements = doc_idx.get(account_id, {}).get("credit_agreement", [])
+        best_agreement, warning = select_current_agreement(agreements, account_id)
+
+        if best_agreement is None:
+            logger.error(f"Сценарий {scenario_id} ({account_id}): {warning}")
+            manual_review.append({"scenario_id": scenario_id, "account_id": account_id, "reason": warning})
+            continue
+
+        covenants_text = extract_covenants(best_agreement["text"])
+        for point_id in COVENANT_POINTS:
+            if covenants_text.get(point_id, "missing") == "missing":
+                logger.warning(f"{scenario_id}/{point_id}: текст пункта не найден в договоре {best_agreement['filename']}.")
+
+        # Один раз на счёт: и CSV для промпта, и словарь для постпроцессинга.
+        account_df = _prepare_account_transactions(acc_txns)
+        transactions_csv = _compact_transactions_csv(account_df)
+        txn_lookup = dict(zip(account_df["txn_id"], account_df["amount_usd"]))
+        valid_txn_ids = set(txn_lookup.keys())
+
+        if not is_first_call:
+            logger.debug(f"Пауза {GROQ_DELAY_SECONDS}с перед следующим вызовом LLM (троттлинг Groq TPM)...")
+            time.sleep(GROQ_DELAY_SECONDS)
+        is_first_call = False
+
+        # ОДИН вызов на счёт покрывает все 3 пункта (6.1+6.2+6.3) сразу — вместо
+        # 3 отдельных вызовов, где транзакции пришлось бы отправлять трижды.
+        # См. историю чата: это снижает число вызовов 36->12 и почти вдвое
+        # снижает суммарный расход входных токенов на транзакциях.
+        context = {"covenants_text": covenants_text, "transactions_csv": transactions_csv}
+        prompt = f"Проанализируй сценарий {scenario_id}, пункты ковенанта 6.1, 6.2 и 6.3 одним ответом."
+        raw_results = call_llm(prompt, context)
+
+        for point_id in COVENANT_POINTS:
+            raw_result = raw_results.get(point_id, {})
+
+            cell_counter += 1
+            elapsed_min = (time.time() - run_started) / 60
+            logger.info(f"Прогресс: {cell_counter}/{total_cells} ячеек обработано "
+                        f"({scenario_id}/{point_id}, статус={raw_result.get('status')}), "
+                        f"прошло {elapsed_min:.1f} мин.")
+
+            final_cell, needs_review, notes = sanitize_llm_result(
+                raw_result, txn_lookup, valid_txn_ids,
+                scenario_id=scenario_id, point_id=point_id,
+            )
+            submission["answers"][scenario_id][point_id] = final_cell
+
+            if needs_review:
+                needs_review_cells.append({
+                    "scenario_id": scenario_id,
+                    "point_id": point_id,
+                    "notes": notes,
+                })
+
+    if manual_review:
+        logger.warning(f"{len(manual_review)} сценариев требуют ручной проверки (нет действующего договора): "
+                        f"{[m['scenario_id'] for m in manual_review]}")
+
+    # Шаг финальный: валидация и сохранение
+    validate_and_save(submission, template_path, output_path)
+
+    # НОВОЕ: печатаем ячейки, которые постпроцессинг был вынужден скорректировать —
+    # они структурно валидны и уже в submission.json, но заслуживают ручной
+    # проверки перед сдачей (особенно форс-BREACH и нераспознанный computation_type).
+    if needs_review_cells:
+        print(f"\n--- Ячейки, требующие ручной проверки: {len(needs_review_cells)} ---")
+        for item in needs_review_cells:
+            print(f"  {item['scenario_id']}/{item['point_id']}:")
+            for note in item["notes"]:
+                print(f"    - {note}")
+    else:
+        print("\n--- Постпроцессинг не потребовал коррекций ни в одной ячейке ---")
+
+    return submission
